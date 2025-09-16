@@ -27,6 +27,7 @@ import (
 	"os"
 	"os/signal"
 	"runtime"
+	"sync"
 	"syscall"
 	"time"
 
@@ -47,6 +48,88 @@ import (
 	"github.com/osrg/gobgp/v4/pkg/metrics"
 	"github.com/osrg/gobgp/v4/pkg/server"
 )
+
+type TLSReloader struct {
+	interval     int
+	certFilePath string
+	keyFilePath  string
+	caFilePath   string
+
+	mu            sync.Mutex
+	currentConfig *tls.Config
+}
+
+func newTLSReloader(interval int, certFilePath, keyFilePath, caFilePath string) (*TLSReloader, error) {
+	reloader := TLSReloader{
+		interval:     interval,
+		certFilePath: certFilePath,
+		keyFilePath:  keyFilePath,
+		caFilePath:   caFilePath,
+	}
+
+	err := reloader.Reload()
+	if err != nil {
+		return nil, err
+	}
+
+	go reloader.Watch()
+
+	return &reloader, nil
+}
+
+func (r *TLSReloader) Watch() {
+	for {
+		time.Sleep(time.Duration(r.interval))
+		logger.Debug("Reloading certificates")
+		err := r.Reload()
+		if err != nil {
+			logger.Warnf("Error reloading certificates. Keeping existing ones. %s", err)
+		} else {
+			logger.Debug("Finished reloading certificates")
+		}
+	}
+}
+
+func (r *TLSReloader) Reload() error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	// server cert/key
+	cert, err := tls.LoadX509KeyPair(r.certFilePath, r.keyFilePath)
+	if err != nil {
+		logger.Warnf("Failed to load server certificate/key pair: %v", err)
+		return err
+	}
+	tlsConfig := &tls.Config{Certificates: []tls.Certificate{cert}}
+
+	// client CA
+	if len(r.caFilePath) != 0 {
+		tlsConfig.ClientCAs = x509.NewCertPool()
+		pemCerts, err := os.ReadFile(r.caFilePath)
+		if err != nil {
+			logger.Warnf("Failed to load client CA certificates from %q: %v", r.caFilePath, err)
+			return err
+		}
+		if ok := tlsConfig.ClientCAs.AppendCertsFromPEM(pemCerts); !ok {
+			logger.Warnf("No valid client CA certificates in %q", r.caFilePath)
+			return err
+		}
+		tlsConfig.ClientAuth = tls.RequireAndVerifyClientCert
+	}
+	r.currentConfig = tlsConfig
+	return nil
+}
+
+func (r *TLSReloader) getConfigForClient(_ *tls.ClientHelloInfo) (*tls.Config, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.currentConfig, nil
+}
+
+func (r *TLSReloader) GetMainConfig() *tls.Config {
+	return &tls.Config{
+		GetConfigForClient: r.getConfigForClient,
+	}
+}
 
 var logger = logrus.New()
 
@@ -76,6 +159,7 @@ func main() {
 		TLSCertFile       string  `long:"tls-cert-file" description:"The TLS cert file"`
 		TLSKeyFile        string  `long:"tls-key-file" description:"The TLS key file"`
 		TLSClientCAFile   string  `long:"tls-client-ca-file" description:"Optional TLS client CA file to authenticate clients against"`
+		TLSReloadInterval int     `long:"tls-reload-interval" description:"Optional Time in seconds when certificates and CAs are reloaded from disk"`
 		Version           bool    `long:"version" description:"show version number"`
 		SentryDSN         string  `long:"sentry-dsn" description:"Sentry DSN" default:""`
 		SentryEnvironment string  `long:"sentry-environment" description:"Sentry environment" default:"development"`
@@ -196,27 +280,12 @@ func main() {
 	maxSize := 256 << 20
 	grpcOpts := []grpc.ServerOption{grpc.MaxRecvMsgSize(maxSize), grpc.MaxSendMsgSize(maxSize)}
 	if opts.TLS {
-		// server cert/key
-		cert, err := tls.LoadX509KeyPair(opts.TLSCertFile, opts.TLSKeyFile)
+		reloader, err := newTLSReloader(opts.TLSReloadInterval, opts.TLSCertFile, opts.TLSKeyFile, opts.TLSClientCAFile)
 		if err != nil {
-			logger.Fatalf("Failed to load server certificate/key pair: %v", err)
-		}
-		tlsConfig := &tls.Config{Certificates: []tls.Certificate{cert}}
-
-		// client CA
-		if len(opts.TLSClientCAFile) != 0 {
-			tlsConfig.ClientCAs = x509.NewCertPool()
-			pemCerts, err := os.ReadFile(opts.TLSClientCAFile)
-			if err != nil {
-				logger.Fatalf("Failed to load client CA certificates from %q: %v", opts.TLSClientCAFile, err)
-			}
-			if ok := tlsConfig.ClientCAs.AppendCertsFromPEM(pemCerts); !ok {
-				logger.Fatalf("No valid client CA certificates in %q", opts.TLSClientCAFile)
-			}
-			tlsConfig.ClientAuth = tls.RequireAndVerifyClientCert
+			logger.Fatalf("Error loading initial TLS Values: %s", err)
 		}
 
-		creds := credentials.NewTLS(tlsConfig)
+		creds := credentials.NewTLS(reloader.GetMainConfig())
 		grpcOpts = append(grpcOpts, grpc.Creds(creds))
 	}
 
